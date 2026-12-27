@@ -4,7 +4,20 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
-<link rel="icon" href="data:,">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#1a120b">
+<meta name="description" content="Car Park Simulator — a golden-hour parking game in your browser. Five parking challenges, free drive and a three-lap race, with photoreal cars and props. No download, plays on phone and desktop.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Car Park Simulator">
+<meta property="og:description" content="Golden-hour parking game in your browser — five challenges, free drive, three-lap race.">
+<meta property="og:image" content="https://lesterppo.github.io/car-park-simulator/og-image.jpg">
+<meta property="og:url" content="https://lesterppo.github.io/car-park-simulator/">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Car Park Simulator — Photoreal</title>
 <style>
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -3729,6 +3742,24 @@ requestAnimationFrame(frame);
 }
 if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",function(){setTimeout(initGame,30);});}
 else{setTimeout(initGame,30);}
+</script>
+
+<script>
+/* Website shell: offline cache + install prompt (GitHub Pages hosting) */
+if('serviceWorker' in navigator && location.protocol==='https:'){
+  navigator.serviceWorker.register('sw.js').catch(function(){});
+}
+var deferredInstall=null;
+window.addEventListener('beforeinstallprompt',function(e){
+  e.preventDefault(); deferredInstall=e;
+  var b=document.createElement('button');
+  b.textContent='Install app';
+  b.style.cssText='position:fixed;right:14px;bottom:14px;z-index:9999;padding:10px 16px;'+
+    'border-radius:999px;border:1px solid rgba(255,255,255,.35);cursor:pointer;'+
+    'background:rgba(20,14,8,.82);color:#ffd9a0;font:600 14px system-ui';
+  b.onclick=function(){b.remove();deferredInstall.prompt();deferredInstall=null;};
+  document.body.appendChild(b);
+});
 </script>
 </body>
 </html>
