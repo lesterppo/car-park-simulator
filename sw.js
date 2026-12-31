@@ -1,5 +1,5 @@
-const CACHE = 'car-park-sim-v2';
-const ASSETS = ['./', 'index.html', 'manifest.json', 'icon-192.png', 'icon-512.png'];
+const CACHE = 'car-park-sim-v3-multiplayer';
+const ASSETS = ['./', 'index.html', 'manifest.json', 'peerjs.min.js', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
 });
