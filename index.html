@@ -188,6 +188,7 @@
   #roomCodeBig{font-family:ui-monospace,Menlo,monospace;font-size:30px;font-weight:800;letter-spacing:.14em;color:#ffc857;text-align:center;padding:4px 0 0}
   #lobbyStatus{font-size:13px;color:#cfdae2;min-height:19px;margin:6px 0}
   #lobbyStatus.err{color:#ff9a86}
+  #transportLine{font-size:12px;font-weight:700;letter-spacing:.04em;color:#ffc857;min-height:16px;margin:2px 0 4px}
   #playerList{display:flex;flex-direction:column;gap:5px;margin:8px 0 12px}
   .pRow{display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:10px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);font-size:14px}
   .pRow .dot{width:12px;height:12px;border-radius:50%;flex:none;border:1px solid rgba(255,255,255,.6)}
@@ -385,33 +386,34 @@
     <button class="bigBtn battle" id="battleBtn" type="button">Car Park Battle — same bay, first parked wins</button>
     <button class="bigBtn" id="startBtn" type="button">Parking — 5 bays</button>
     <button class="ghostBtn" id="freeBtn" type="button">Free drive — no timer, any bay</button>
-    <div id="buildMark">build v3.0-multiplayer · rooms via WebRTC (PeerJS)</div>
+    <div id="buildMark">build v3.1-relay · rooms via relay + WebRTC</div>
   </div>
 </div>
 
 
 <div class="overlay hidden" id="lobbyOverlay">
   <div class="card">
-    <div class="kicker">ONLINE ROOM · WEBRTC P2P</div>
+    <div class="kicker">ONLINE ROOM · RELAY + WEBRTC P2P</div>
     <h2 id="lobbyTitle">Race with friends.</h2>
     <div id="roomCodeBig" class="hidden"></div>
     <div id="lobbyStatus">Pick a name, then create a room or join with a code. Solo modes work even if the room service is down.</div>
+    <div id="transportLine">Relay + direct P2P — whichever connects first</div>
     <div class="lobbyGrid">
       <label class="lobbyField">YOUR NAME<input id="lobbyName" maxlength="16" autocomplete="off" placeholder="e.g. Muse"></label>
       <label class="lobbyField">ROOM CODE<input id="lobbyCode" maxlength="6" autocomplete="off" placeholder="ABC123" style="text-transform:uppercase"></label>
       <label class="lobbyField">MODE<select id="lobbyMode"><option value="race">Race — 3 laps</option><option value="battle">Car Park Battle</option></select></label>
       <label class="lobbyField">MAX HUMANS<select id="lobbyMax"><option>2</option><option>3</option><option selected>4</option><option>5</option><option>6</option></select></label>
       <label class="lobbyField">AI CARS (RACE)<select id="lobbyAI"><option>0</option><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option><option>6</option><option>7</option></select></label>
-      <label class="lobbyField">SHARE LINK<input id="lobbyLink" readonly placeholder="appears when hosting"></label>
+      <label class="lobbyField wide">SHARE LINK<input id="lobbyLink" readonly placeholder="appears when hosting" onclick="this.select()"></label>
     </div>
     <div id="playerList"></div>
-    <div class="lobbyBtns">
+    <div class="lobbyBtns" id="lobbyJoinBtns">
       <button class="bigBtn room" id="createBtn" type="button">Create room</button>
       <button class="bigBtn" id="joinBtn" type="button">Join room</button>
     </div>
     <div class="lobbyBtns">
       <button class="ghostBtn hidden" id="readyBtn" type="button">Ready</button>
-      <button class="ghostBtn hidden" id="copyLinkBtn" type="button">Copy invite link</button>
+      <button class="ghostBtn hidden" id="copyLinkBtn" type="button">Copy invite link — share this</button>
     </div>
     <button class="bigBtn hidden" id="hostStartBtn" type="button">Start</button>
     <button class="ghostBtn hidden" id="soloTestBtn" type="button">Solo test start (just me + AI, for testing)</button>
@@ -3862,14 +3864,15 @@ if(softwareGL){
   });
 }
 /* ================= multiplayer: rooms, lobby, battle, tower =================
-   WebRTC P2P via PeerJS public broker (0.peerjs.com). Host is authoritative
+   Relay (MQTT-over-WSS, see relay module below) + WebRTC P2P via PeerJS
+   public broker (0.peerjs.com), raced per guest. Host is authoritative
    for lobby, countdown, seed/config, AI cars, target bay and winner.
    Each client simulates its own car and broadcasts state ~15 Hz.
    No anti-cheat: clients are trusted. Solo modes never need the network:
    PeerJS is loaded lazily only when a room is created/joined.
    Test hook: window.__cps (documented in README) — state snapshot plus
    force-start/park helpers for automated two-client evidence sampling. */
-var CPS_BUILD="v3.0-multiplayer-20270101";
+var CPS_BUILD="v3.1-relay-20270101";
 var HUMAN_COLORS=[0xe0232e,0xff7a2e,0xff2e88,0x9be15d,0x00d5ff,0xffd60a];
 function cssColor(hex){return "#"+hex.toString(16).padStart(6,"0");}
 function escapeHtml(t){return String(t==null?"":t).replace(/[&<>"']/g,function(c){
@@ -3973,6 +3976,7 @@ function placeRemoteCarsOnGrid(order,players,myHuman){
     var g=gridSlot(slot),p=placeOnTrack(g.s,g.lat);
     var r=ensureRemote(pl.id,pl.name,pl.color);
     r.x=r.tx=p.x;r.z=r.tz=p.z;r.heading=r.th=p.heading;r.speed=r.tspeed=0;
+    r.tvx=r.tvz=0;r.lastStateAt=Date.now();
     r.progress=g.s;r.lap=1;r.finished=false;r.finishTime=0;r.parked=false;r.hasState=true;
     r.mesh.position.set(p.x,p.y,p.z);r.mesh.rotation.y=p.heading;r.mesh.visible=true;
   });
@@ -3981,7 +3985,11 @@ function updateRemotes(dt){
   Object.keys(remoteCars).forEach(function(k){
     var r=remoteCars[k];if(!r.mesh.visible||!r.hasState)return;
     var k2=1-Math.exp(-9*dt);
-    r.x+=(r.tx-r.x)*k2;r.z+=(r.tz-r.z)*k2;
+    /* dead-reckon the target up to 250ms so relay RTT (~200ms) does not
+       make remote cars lag-then-jump; cap stops runaway on packet loss */
+    var age=r.lastStateAt?Math.min(0.25,(Date.now()-r.lastStateAt)/1000):0;
+    var px=r.tx+(r.tvx||0)*age,pz=r.tz+(r.tvz||0)*age;
+    r.x+=(px-r.x)*k2;r.z+=(pz-r.z)*k2;
     r.heading+=angDiff(r.th,r.heading)*k2;
     r.speed=damp(r.speed,r.tspeed,9,dt);r.steer=damp(r.steer,r.tsteer,9,dt);
     r.wheelSpin+=r.speed/0.34*dt;
@@ -4231,7 +4239,13 @@ function endBattleByHost(){
 /* ---------- PeerJS room netcode (host-authoritative star) ---------- */
 var net={active:false,role:null,peer:null,code:null,myId:null,myName:"Player",
   myColor:HUMAN_COLORS[0],players:[],settings:{mode:"race",maxHumans:4,ai:3},
-  conns:{},hostConn:null,started:false,joining:false,iceState:"—",lastError:"",sendAcc:0,pingAcc:0,lastHostSeen:0};
+  conns:{},hostConn:null,started:false,joining:false,iceState:"—",lastError:"",sendAcc:0,pingAcc:0,lastHostSeen:0,
+  /* v3.1 relay: conns/hostConn hold link objects {peer,kind,broker,send,close,_lastSeen} */
+  transport:null,transportPrefOverride:null,relayClients:[],relayClient:null,
+  relayBroker:null,relayPresence:null,relayEpoch:null,beaconTimer:null,
+  warmClients:null,hostRelayReady:false,hostPeerReady:false,pingTimer:null,myReady:false,
+  msgTx:0,msgRx:0,relayTx:0,relayRx:0,stateHz:15,relayLoss:0,
+  stateSeq:0,lastSeq:{},seqStats:{recv:0,missing:0}};
 var peerJsPromise=null;
 function loadPeerJs(){
   if(window.Peer)return Promise.resolve(window.Peer);
@@ -4304,14 +4318,18 @@ function renderLobby(){
   $("roomCodeBig").classList.toggle("hidden",!inRoom);
   if(inRoom)$("roomCodeBig").textContent="ROOM "+net.code;
   $("readyBtn").classList.toggle("hidden",!inRoom);
-  $("copyLinkBtn").classList.toggle("hidden",!(inRoom&&net.role==="host"));
+  $("copyLinkBtn").className=(inRoom&&net.role==="host")?"bigBtn room":"ghostBtn hidden";
   $("hostStartBtn").classList.toggle("hidden",!(inRoom&&net.role==="host"));
   $("soloTestBtn").classList.toggle("hidden",
     !(inRoom&&net.role==="host"&&net.players.filter(function(p){return p.connected;}).length<=1));
-  $("createBtn").disabled=inRoom;$("joinBtn").disabled=inRoom;
-  $("lobbyCode").disabled=inRoom;
+  /* while hosting/in-room (or connecting) Create+Join go away entirely */
+  $("lobbyJoinBtns").classList.toggle("hidden",inRoom||net.joining);
+  $("createBtn").disabled=inRoom||net.joining;$("joinBtn").disabled=inRoom||net.joining;
+  $("lobbyCode").disabled=inRoom||net.joining;
+  $("lobbyName").disabled=inRoom;
   var hostCtl=inRoom&&net.role==="host";
-  ["lobbyMode","lobbyMax","lobbyAI"].forEach(function(id){$(id).disabled=inRoom&&!hostCtl;});
+  /* guest MODE/MAX HUMANS/AI CARS are read-only and host-synced via lobby msgs */
+  ["lobbyMode","lobbyMax","lobbyAI"].forEach(function(id){$(id).disabled=(inRoom&&!hostCtl)||net.joining;});
   if(inRoom){
     var link=location.origin+location.pathname+"?room="+net.code;
     $("lobbyLink").value=link;
@@ -4333,7 +4351,10 @@ function renderLobby(){
       (pl.host?'<span class="tag">HOST</span>':"")+
       '<span class="rdy'+(pl.ready?" on":"")+'">'+(pl.connected?(pl.ready?"READY":"…"):"LEFT")+'</span></div>';
   }).join("");
+  updateTransportLine();
+  if(net.active)startNetPingTimer();
 }
+
 function openLobby(mode){
   if(mode)net.settings.mode=mode;
   settingsToUI(net.settings);
@@ -4344,11 +4365,13 @@ function openLobby(mode){
   $("startOverlay").classList.add("hidden");
   $("resultOverlay").classList.add("hidden");
   $("lobbyOverlay").classList.remove("hidden");
+  if(!net.active)startRelayWarm(); /* relay connects at lobby open, in parallel */
   renderLobby();
   if(!net.active)lobbyStatus("Pick a name, then create a room or join with a code. "+
-    "No lobby timeout — the host can wait here as long as needed.");
+    "Relay + direct P2P race each other — no lobby timeout.");
 }
 function closeLobbyToMenu(){
+  stopRelayWarm(null);
   if(net.active)leaveRoom("left");
   $("lobbyOverlay").classList.add("hidden");
   quitToMenu();
@@ -4377,151 +4400,1100 @@ function trackIce(conn){
   }catch(e){}
   upd();
 }
+/* ================= relay transport v3.1 (MQTT 3.1.1 over WSS) =================
+   Hand-rolled minimal MQTT client (no CDN dependency) + relay link layer.
+   Why: WebRTC-only rooms fail phone-to-phone on mobile CGNAT / strict NAT
+   (PeerJS default TURN hostnames do not resolve). Relay is therefore a
+   first-class parallel path, not a 15s-later fallback: the host always
+   multi-homes a retained presence + 2s live beacon on every broker it can
+   reach and listens for relay joins from room creation; the guest scans the
+   same ordered broker list and races relay against direct WebRTC with the
+   same guest id (host dedupes by id). Mixed-transport rooms are normal:
+   each guest independently lands on relay or direct P2P.
+   Topics: cps/v1/<code>/presence (retained QoS1 + LWT, presence only),
+   cps/v1/<code>/up/<guestId> (topic-bound sender), cps/v1/<code>/down
+   (host broadcast, published once per broker), cps/v1/<code>/down/<id>.
+   The topic is derivable from the 6-char code alone because that is all a
+   guest knows; on a public broker anyone can wildcard-list live rooms.
+   Presence payload carries no code and no names; rooms are short-lived,
+   no personal data, host remains judge. See README. */
+/* CPS-MQTT-BEGIN */
+var RELAY_BROKERS=[
+  {name:"shiftr",url:"wss://public.cloud.shiftr.io:443/mqtt",
+   username:"public",password:"public"}, /* public demo broker, by design */
+  {name:"coreflux",url:"wss://iot.coreflux.cloud:443/mqtt"},
+  {name:"emqx",url:"wss://broker.emqx.io:8084/mqtt"} /* last resort: ~58msg/s
+   cap + unreliable retained (measured) -> 8Hz state cap when landed here */
+];
+function transportPref(){
+  if(net.transportPrefOverride)return net.transportPrefOverride;
+  try{
+    var t=new URLSearchParams(location.search).get("transport");
+    if(t==="relay"||t==="webrtc")return t;
+  }catch(e){}
+  return "auto";
+}
+function relayTopic(code,suffix){return "cps/v1/"+String(code).toLowerCase()+"/"+suffix;}
+function mqttUtf8Encode(s){
+  if(typeof TextEncoder!=="undefined")return new TextEncoder().encode(s);
+  var u=unescape(encodeURIComponent(s)),out=new Uint8Array(u.length);
+  for(var i=0;i<u.length;i++)out[i]=u.charCodeAt(i);
+  return out;
+}
+function mqttUtf8Decode(bytes){
+  if(typeof TextDecoder!=="undefined")return new TextDecoder().decode(bytes);
+  var s="";for(var i=0;i<bytes.length;i++)s+=String.fromCharCode(bytes[i]);
+  return decodeURIComponent(escape(s));
+}
+function mqttRemainingLength(n){
+  var out=[];
+  do{var b=n%128;n=Math.floor(n/128);if(n>0)b|=0x80;out.push(b);}while(n>0);
+  return out;
+}
+function mqttConcat(parts){
+  var len=0,i;for(i=0;i<parts.length;i++)len+=parts[i].length;
+  var out=new Uint8Array(len),off=0;
+  for(i=0;i<parts.length;i++){out.set(parts[i],off);off+=parts[i].length;}
+  return out;
+}
+function mqttStrBytes(s){
+  var b=mqttUtf8Encode(s),out=new Uint8Array(2+b.length);
+  out[0]=(b.length>>8)&255;out[1]=b.length&255;out.set(b,2);return out;
+}
+function mqttPacket(headerByte,body){
+  var rl=mqttRemainingLength(body.length);
+  var head=new Uint8Array(1+rl.length);head[0]=headerByte;
+  for(var i=0;i<rl.length;i++)head[1+i]=rl[i];
+  return mqttConcat([head,body]);
+}
+function mqttEncodeConnect(o){
+  var flags=0x02; /* clean session */
+  if(o.username)flags|=0x80;
+  if(o.password)flags|=0x40;
+  if(o.will){flags|=0x04|((o.will.qos||0)<<3);if(o.will.retain)flags|=0x20;}
+  var keepAlive=o.keepAlive||30;
+  var vh=mqttConcat([mqttStrBytes("MQTT"),
+    new Uint8Array([4,flags,(keepAlive>>8)&255,keepAlive&255])]);
+  var parts=[vh,mqttStrBytes(o.clientId)];
+  if(o.will){parts.push(mqttStrBytes(o.will.topic));
+    parts.push(mqttStrBytes(o.will.payload||""));}
+  if(o.username)parts.push(mqttStrBytes(o.username));
+  if(o.password)parts.push(mqttStrBytes(o.password));
+  return mqttPacket(0x10,mqttConcat(parts));
+}
+function mqttEncodePublish(topic,payload,qos,retain,packetId){
+  var head=0x30|((qos||0)<<1)|(retain?1:0);
+  var parts=[mqttStrBytes(topic)];
+  if(qos>0)parts.push(new Uint8Array([(packetId>>8)&255,packetId&255]));
+  parts.push(typeof payload==="string"?mqttUtf8Encode(payload):payload);
+  return mqttPacket(head,mqttConcat(parts));
+}
+function mqttEncodeSubscribe(packetId,topics){
+  var parts=[new Uint8Array([(packetId>>8)&255,packetId&255])];
+  topics.forEach(function(t){parts.push(mqttStrBytes(t.topic));
+    parts.push(new Uint8Array([t.qos||0]));});
+  return mqttPacket(0x82,mqttConcat(parts));
+}
+function mqttEncodePuback(packetId){
+  return mqttPacket(0x40,new Uint8Array([(packetId>>8)&255,packetId&255]));
+}
+function mqttEncodePingreq(){return new Uint8Array([0xC0,0x00]);}
+function mqttEncodeDisconnect(){return new Uint8Array([0xE0,0x00]);}
+/* Decode as many complete packets as buffer holds; returns {packets,rest}. */
+function mqttDecodePackets(buf){
+  var packets=[],off=0;
+  while(off<buf.length){
+    var start=off,header=buf[off++],mult=1,remLen=0,digits=0,ok=true;
+    while(true){
+      if(off>=buf.length){ok=false;break;}
+      var b=buf[off++];digits++;
+      remLen+=(b&127)*mult;mult*=128;
+      if(!(b&0x80))break;
+      if(digits>4){ok=false;break;}
+    }
+    if(!ok||off+remLen>buf.length){off=start;break;}
+    var body=buf.subarray(off,off+remLen);off+=remLen;
+    var type=header>>4,p={type:type,flags:header&15};
+    if(type===2){p.sessionPresent=body[0]&1;p.returnCode=body[1];}
+    else if(type===3){
+      p.qos=(header>>1)&3;p.retain=!!(header&1);p.dup=!!(header&8);
+      var tl=(body[0]<<8)|body[1],pos=2;
+      p.topic=mqttUtf8Decode(body.subarray(pos,pos+tl));pos+=tl;
+      if(p.qos>0){p.packetId=(body[pos]<<8)|body[pos+1];pos+=2;}
+      p.payload=body.subarray(pos);
+      p.payloadText=mqttUtf8Decode(p.payload);
+    }
+    else if(type===4||type===9){
+      p.packetId=(body[0]<<8)|body[1];
+      if(type===9)p.granted=Array.prototype.slice.call(body.subarray(2));
+    }
+    packets.push(p);
+  }
+  return {packets:packets,rest:buf.slice(off)};
+}
+function createMqttClient(broker,opts){
+  opts=opts||{};
+  var ws=null,buf=new Uint8Array(0),nextPid=1,pingTimer=null;
+  var pendingSub={},intentional=false,connectSettle=null;
+  var client={broker:broker,connected:false,connecting:false,
+    onMessage:null,onClose:null,tx:0,rx:0,
+    connect:function(){
+      if(client.connected)return Promise.resolve(true);
+      if(client.connecting&&client._connectPromise)return client._connectPromise;
+      client.connecting=true;intentional=false;
+      client._connectPromise=new Promise(function(resolve,reject){
+        var settled=false;
+        function fail(err){
+          if(settled)return;settled=true;client.connecting=false;
+          try{if(ws)ws.close();}catch(e){}
+          reject(err instanceof Error?err:new Error(String(err||"mqtt connect failed")));
+        }
+        var to=setTimeout(function(){fail(new Error("mqtt connect timeout"));},
+          opts.timeoutMs||15000);
+        try{ws=new WebSocket(broker.url,"mqtt");}
+        catch(e){clearTimeout(to);fail(e);return;}
+        ws.binaryType="arraybuffer";
+        ws.onopen=function(){
+          try{ws.send(mqttEncodeConnect({clientId:opts.clientId,
+            username:broker.username,password:broker.password,
+            keepAlive:opts.keepAlive||30,will:opts.will}));}
+          catch(e){clearTimeout(to);fail(e);}
+        };
+        ws.onmessage=function(ev){
+          var chunk=new Uint8Array(ev.data);
+          buf=mqttConcat([buf,chunk]);
+          var dec=mqttDecodePackets(buf);buf=dec.rest;
+          dec.packets.forEach(function(p){
+            if(p.type===2){ /* CONNACK */
+              clearTimeout(to);
+              if(p.returnCode===0){
+                client.connected=true;client.connecting=false;
+                var pingMs=Math.max(5000,((opts.keepAlive||30)*1000)/2);
+                pingTimer=setInterval(function(){
+                  if(client.connected&&ws&&ws.readyState===1){
+                    try{ws.send(mqttEncodePingreq());}catch(e){}
+                  }},pingMs);
+                if(!settled){settled=true;resolve(true);}
+              }else fail(new Error("mqtt CONNACK rc="+p.returnCode));
+            }else if(p.type===3){ /* PUBLISH */
+              client.rx++;
+              if(p.qos===1&&ws&&ws.readyState===1){
+                try{ws.send(mqttEncodePuback(p.packetId));}catch(e){}
+              }
+              if(client.onMessage){
+                try{client.onMessage(p.topic,p.payloadText,p);}catch(e){}
+              }
+            }else if(p.type===9){ /* SUBACK */
+              var cb=pendingSub[p.packetId];
+              if(cb){delete pendingSub[p.packetId];cb(p.granted);}
+            }
+            /* PUBACK (4) / PINGRESP (13): nothing to do */
+          });
+        };
+        ws.onerror=function(){/* close event follows */};
+        ws.onclose=function(){
+          var wasConnected=client.connected;
+          client.connected=false;client.connecting=false;
+          if(pingTimer){clearInterval(pingTimer);pingTimer=null;}
+          Object.keys(pendingSub).forEach(function(k){
+            var cb=pendingSub[k];delete pendingSub[k];cb(null);});
+          if(!settled){clearTimeout(to);
+            fail(new Error("mqtt socket closed before CONNACK"));}
+          else if(client.onClose){
+            try{client.onClose(intentional,wasConnected);}catch(e){}
+          }
+        };
+      });
+      return client._connectPromise;
+    },
+    publish:function(topic,payload,qos,retain){
+      if(!client.connected||!ws||ws.readyState!==1)return false;
+      var pid=qos>0?nextPid++:0;if(nextPid>65000)nextPid=1;
+      try{ws.send(mqttEncodePublish(topic,payload,qos,retain,pid));}
+      catch(e){return false;}
+      client.tx++;return true;
+    },
+    subscribe:function(topics){
+      if(!client.connected)return Promise.resolve(false);
+      var pid=nextPid++;if(nextPid>65000)nextPid=1;
+      return new Promise(function(resolve){
+        var done=false;
+        var to=setTimeout(function(){
+          if(!done){done=true;delete pendingSub[pid];resolve(false);}},3000);
+        pendingSub[pid]=function(granted){
+          if(!done){done=true;clearTimeout(to);
+            resolve(!!granted&&granted.every(function(g){return g<128;}));}};
+        try{ws.send(mqttEncodeSubscribe(pid,topics));}
+        catch(e){clearTimeout(to);delete pendingSub[pid];resolve(false);}
+      });
+    },
+    close:function(graceful){
+      intentional=true;
+      if(pingTimer){clearInterval(pingTimer);pingTimer=null;}
+      if(ws){
+        try{
+          if(graceful&&client.connected&&ws.readyState===1)
+            ws.send(mqttEncodeDisconnect());
+          ws.close();
+        }catch(e){}
+      }
+      client.connected=false;
+    }
+  };
+  return client;
+}
+/* CPS-MQTT-END */
+
+function relayQoS(msg){
+  return (msg.t==="state"||msg.t==="snap"||msg.t==="ping"||msg.t==="pong")?0:1;
+}
+function publishRelay(client,topic,msg){
+  if(!client)return false;
+  var env={from:net.myId,msg:msg};
+  if(msg.t==="state"||msg.t==="snap")env.seq=++net.stateSeq;
+  var ok=client.publish(topic,JSON.stringify(env),relayQoS(msg),false);
+  if(ok)net.relayTx++;
+  return ok;
+}
+function noteRelaySeq(from,seq){
+  if(seq==null||!from)return;
+  var last=net.lastSeq[from];
+  if(last!=null&&seq>last){
+    net.seqStats.recv++;
+    net.seqStats.missing+=Math.max(0,seq-last-1);
+    var total=net.seqStats.recv+net.seqStats.missing;
+    if(total>0)net.relayLoss=net.seqStats.missing/total;
+  }
+  if(last==null||seq>last)net.lastSeq[from]=seq;
+}
+function recomputeHostTransport(){
+  if(net.role!=="host")return;
+  net.transport=net.hostPeerReady&&net.hostRelayReady?"webrtc+relay":
+    net.hostRelayReady?"relay":net.hostPeerReady?"webrtc":net.transport;
+}
+function transportLabel(){
+  if(net.joining)return net.role==="host"?"Creating room… (relay + direct)":
+    "Connecting… (relay + direct)";
+  if(!net.active)return "Relay + direct P2P — whichever connects first";
+  if(net.role==="guest")
+    return net.transport==="relay"?"Connected via relay":"Direct P2P";
+  if(net.transport==="webrtc+relay")return "Hosting — relay + direct P2P open";
+  if(net.transport==="relay")return "Hosting — connected via relay";
+  return "Hosting — Direct P2P";
+}
+function updateTransportLine(){
+  var el=$("transportLine");
+  if(el)el.textContent=transportLabel()+
+    (net.active&&net.transport&&net.transport.indexOf("relay")>=0&&net.relayBroker?
+      " ("+net.relayBroker+")":"");
+}
+
+/* ---------- link objects: one surface for WebRTC and relay ---------- */
+function makeWebrtcLink(conn,peerId){
+  return {peer:peerId||conn.peer,kind:"webrtc",broker:null,conn:conn,
+    _lastSeen:Date.now(),
+    send:function(msg){conn.send(msg);},
+    close:function(){try{conn.close();}catch(e){}}};
+}
+function makeRelayHostLink(id,entry){
+  var link={peer:id,kind:"relay",broker:entry.broker.name,_entry:entry,
+    _lastSeen:Date.now(),closed:false,
+    send:function(msg){
+      if(link.closed)return;
+      publishRelay(entry.client,relayTopic(net.code,"down/"+id),msg);
+    },
+    close:function(){link.closed=true;}};
+  return link;
+}
+function makeRelayGuestLink(code,guestId){
+  var link={peer:"cps-"+code.toLowerCase(),kind:"relay",
+    broker:net.relayBroker,_lastSeen:Date.now(),closed:false,
+    send:function(msg){
+      if(link.closed)return;
+      publishRelay(net.relayClient,relayTopic(code,"up/"+guestId),msg);
+    },
+    close:function(){
+      link.closed=true;
+      if(net.relayClient){try{net.relayClient.close(true);}catch(e){}}
+    }};
+  return link;
+}
+
+/* ---------- host relay: multi-home presence + join listener ---------- */
+function presencePayload(gone){
+  return JSON.stringify({v:1,hostId:net.myId,relay:true,gone:!!gone,
+    started:!!net.started,
+    players:net.players.filter(function(p){return p.connected;}).length,
+    epoch:net.relayEpoch,ts:Date.now()});
+}
+function publishPresenceEntry(entry,retained){
+  if(!entry.client||!entry.client.connected)return false;
+  var ok=entry.client.publish(relayTopic(entry.code,"presence"),
+    presencePayload(false),retained?1:0,!!retained);
+  if(ok)net.relayTx++;
+  return ok;
+}
+function publishPresenceAll(retained){
+  (net.relayClients||[]).forEach(function(e){publishPresenceEntry(e,retained);});
+}
+function hostRelayMessage(entry,topic,payloadText){
+  net.relayRx++;
+  var base=relayTopic(entry.code,"");
+  if(topic===base+"presence"){
+    /* collision check window (relay-forced create only) */
+    if(entry._collisionCheck&&payloadText){
+      try{
+        var pr=JSON.parse(payloadText);
+        if(pr&&!pr.gone&&pr.epoch!==net.relayEpoch&&
+           Date.now()-(pr.ts||0)<15000&&entry._onCollision)
+          entry._onCollision();
+      }catch(e){}
+    }
+    return;
+  }
+  if(topic.indexOf(base+"up/")!==0)return;
+  var guestId=topic.slice((base+"up/").length);
+  if(!guestId||guestId.indexOf("/")>=0)return;
+  var env=null;
+  try{env=JSON.parse(payloadText);}catch(e){return;}
+  if(!env||env.from!==guestId||!env.msg||!env.msg.t)return;
+  if(env.msg.t==="hello"){
+    net.msgRx++;
+    if(net.role==="host"&&net.code===entry.code)
+      acceptGuest(makeRelayHostLink(guestId,entry),env.msg.name);
+    return;
+  }
+  var link=net.conns[guestId];
+  if(!link||link.kind!=="relay"||link._entry!==entry){
+    /* heal a false prune: a known guest still sending on relay re-joins
+       by id (dedupe) instead of being silently dropped forever */
+    var known=net.players.filter(function(p){return p.id===guestId;})[0];
+    if(known&&!known.leftIntentionally&&net.role==="host"&&net.code===entry.code){
+      if(acceptGuest(makeRelayHostLink(guestId,entry),known.name))
+        link=net.conns[guestId];
+    }
+    if(!link||link.kind!=="relay"||link._entry!==entry)return;
+  }
+  noteRelaySeq(guestId,env.seq);
+  hostOnData(link,env.msg);
+}
+function startRelayHost(code,opts){
+  opts=opts||{};
+  net.relayEpoch="e"+Math.random().toString(36).slice(2,10);
+  var entries=RELAY_BROKERS.map(function(broker){
+    return {broker:broker,code:code,client:null,connected:false,
+      intentionalClose:false,reconnectTimer:null,
+      _collisionCheck:!!opts.checkCollision,
+      _onCollision:null};
+  });
+  net.relayClients=entries;
+  var firstSettled=false,collision=false;
+  return new Promise(function(resolve){
+    var pending=entries.length,anyOk=false;
+    function settleFirst(ok){
+      if(firstSettled)return;firstSettled=true;
+      resolve({ok:ok,collision:collision});
+    }
+    function entryDone(ok){
+      pending--;
+      if(ok&&!anyOk){
+        anyOk=true;
+        if(opts.checkCollision){
+          /* give retained presence on reachable brokers a brief window
+             to reveal another live host holding this code */
+          setTimeout(function(){settleFirst(true);},900);
+        }else settleFirst(true);
+      }else if(pending<=0&&!anyOk)settleFirst(false);
+    }
+    entries.forEach(function(entry){
+      entry._onCollision=function(){
+        if(!firstSettled&&opts.checkCollision){
+          collision=true;settleFirst(false);
+        }
+      };
+      connectHostEntry(entry,function(ok){
+        if(ok&&opts.checkCollision)entry._collisionCheck=true;
+        entryDone(ok);
+      });
+    });
+    /* 2s live beacon (retained is unreliable on EMQX); retained refresh
+       every 8th beacon so a broker restart self-heals. */
+    var beaconN=0;
+    if(net.beaconTimer)clearInterval(net.beaconTimer);
+    net.beaconTimer=setInterval(function(){
+      if(net.role!=="host"||net.code!==code)return;
+      beaconN++;
+      publishPresenceAll(beaconN%8===0);
+    },2000);
+  });
+}
+function connectHostEntry(entry,firstCb){
+  if(entry.intentionalClose)return;
+  var client=createMqttClient(entry.broker,{
+    clientId:"cps-h-"+entry.code.toLowerCase()+"-"+entry.broker.name,
+    keepAlive:30,
+    will:{topic:relayTopic(entry.code,"presence"),payload:"",
+      qos:1,retain:true}});
+  entry.client=client;
+  client.onMessage=function(topic,payloadText){
+    hostRelayMessage(entry,topic,payloadText);
+  };
+  client.onClose=function(intentional){
+    entry.connected=false;
+    if(intentional||entry.intentionalClose)return;
+    if(net.role!=="host"||net.code!==entry.code)return;
+    /* broker blip: reconnect + resubscribe + republish presence;
+       relay guests on this broker see a gap, prune (15s) is the backstop */
+    entry.reconnectTimer=setTimeout(function(){
+      connectHostEntry(entry,null);
+    },2000);
+  };
+  client.connect().then(function(){
+    entry.connected=true;
+    if(!net.relayBroker)net.relayBroker=entry.broker.name;
+    return client.subscribe([
+      {topic:relayTopic(entry.code,"up/+"),qos:1},
+      {topic:relayTopic(entry.code,"presence"),qos:1}]);
+  }).then(function(){
+    publishPresenceEntry(entry,true);
+    if(firstCb)firstCb(true);
+  }).catch(function(){
+    entry.connected=false;
+    if(firstCb)firstCb(false);
+    if(!entry.intentionalClose&&net.role==="host"&&net.code===entry.code){
+      entry.reconnectTimer=setTimeout(function(){
+        connectHostEntry(entry,null);
+      },5000);
+    }
+  });
+}
+function stopRelayHost(clearPresence){
+  if(net.beaconTimer){clearInterval(net.beaconTimer);net.beaconTimer=null;}
+  (net.relayClients||[]).forEach(function(entry){
+    entry.intentionalClose=true;
+    if(entry.reconnectTimer)clearTimeout(entry.reconnectTimer);
+    if(entry.client&&entry.client.connected&&clearPresence){
+      try{
+        entry.client.publish(relayTopic(entry.code,"presence"),
+          presencePayload(true),1,false);
+        entry.client.publish(relayTopic(entry.code,"presence"),"",1,true);
+      }catch(e){}
+    }
+    if(entry.client){try{entry.client.close(true);}catch(e){}}
+    entry.connected=false;
+  });
+  net.relayClients=[];
+}
+
+/* ---------- guest relay: warm pool + ordered presence scan ---------- */
+function startRelayWarm(){
+  if(net.active||net.warmClients||transportPref()==="webrtc")return;
+  var suffix=Math.random().toString(36).slice(2,8);
+  net.warmClients=RELAY_BROKERS.map(function(broker){
+    var client=createMqttClient(broker,{
+      clientId:"cps-warm-"+suffix+"-"+broker.name,keepAlive:30});
+    var entry={broker:broker,client:client};
+    client.onClose=function(){
+      if(net.warmClients)
+        net.warmClients=net.warmClients.filter(function(e){return e!==entry;});
+    };
+    entry.connectPromise=client.connect().catch(function(){return false;});
+    return entry;
+  });
+}
+function stopRelayWarm(exceptClient){
+  (net.warmClients||[]).forEach(function(entry){
+    if(entry.client!==exceptClient){
+      try{entry.client.close(true);}catch(e){}
+    }
+  });
+  net.warmClients=null;
+}
+function startRelayGuest(code,guestId,handlers){
+  var base=relayTopic(code,"");
+  var hostId="cps-"+code.toLowerCase();
+  var cancelled=false,chosen=null,helloTimer=null,scanDone=false;
+  var warm={};
+  (net.warmClients||[]).forEach(function(e){warm[e.broker.name]=e;});
+  var states=RELAY_BROKERS.map(function(broker,idx){
+    return {broker:broker,idx:idx,client:null,phase:"connecting",
+      presence:null,helloSent:false};
+  });
+  function reachableCount(){
+    return states.filter(function(s){
+      return s.phase==="connected"||s.phase==="presence"||
+        s.phase==="no-presence";}).length;
+  }
+  function maybeScanResult(){
+    if(scanDone||cancelled||chosen)return;
+    var allSettled=states.every(function(s){
+      return s.phase==="failed"||s.phase==="no-presence"||
+        s.phase==="presence";});
+    if(!allSettled)return;
+    scanDone=true;
+    if(states.some(function(s){return s.phase==="presence";}))return;
+    handlers.onScanResult(reachableCount()>0?"none":"unreachable");
+  }
+  function choose(state){
+    if(cancelled||chosen)return;
+    chosen=state;
+    net.relayBroker=state.broker.name;
+    if(state.broker.name==="emqx")net.stateHz=8;
+    function hello(){
+      if(cancelled||handlers.isSettled())return;
+      publishRelay(state.client,base+"up/"+guestId,
+        {t:"hello",name:net.myName});
+    }
+    hello();
+    helloTimer=setInterval(hello,2000); /* until welcome/reject/cancel */
+    setTimeout(function(){if(helloTimer)clearInterval(helloTimer);},14000);
+  }
+  function maybeChoose(){
+    if(cancelled||chosen)return;
+    for(var i=0;i<states.length;i++){
+      var s=states[i];
+      if(s.phase==="presence"){
+        var higherPending=states.slice(0,i).some(function(h){
+          return h.phase==="connecting"||h.phase==="connected";});
+        if(!higherPending){choose(s);return;}
+        /* a lower broker found the host; give higher brokers a short
+           grace to win (deterministic ordered preference), then take it */
+        if(!s._graceTimer){
+          s._graceTimer=setTimeout(function(){choose(s);},700);
+        }
+        return;
+      }
+    }
+  }
+  function wire(state,client){
+    var broker=state.broker;
+    state.client=client;
+    client.onMessage=function(topic,payloadText){
+      net.relayRx++;
+      if(topic===base+"presence"){
+        var pr=null;
+        if(payloadText){try{pr=JSON.parse(payloadText);}catch(e){}}
+        if(pr&&!pr.gone){
+          state.presence=pr;state.phase="presence";
+          net.relayPresence=pr;
+          maybeChoose();maybeScanResult();
+        }else{
+          if(state.phase!=="presence")state.phase="connected";
+          if(chosen===state)net.relayPresence=pr||{gone:true};
+        }
+        return;
+      }
+      if(topic!==base+"down"&&topic!==base+"down/"+guestId)return;
+      var env=null;
+      try{env=JSON.parse(payloadText);}catch(e){return;}
+      if(!env||env.from!==hostId||!env.msg||!env.msg.t)return;
+      if(env.msg.t==="welcome"){
+        if(helloTimer)clearInterval(helloTimer);
+        handlers.onWelcome(env.msg,client,broker);
+      }else if(env.msg.t==="reject"){
+        if(helloTimer)clearInterval(helloTimer);
+        handlers.onReject(env.msg.reason||"Join rejected by host.");
+      }else{
+        noteRelaySeq(hostId,env.seq);
+        guestOnData(env.msg);
+      }
+    };
+    client.onClose=function(intentional){
+      if(cancelled||intentional)return;
+      if(chosen===state&&net.active&&net.role==="guest"&&
+         net.transport==="relay"){
+        reconnectGuestRelay(code,guestId,state,handlers);
+      }else if(state.phase==="connecting"||state.phase==="connected"){
+        state.phase="failed";maybeChoose();maybeScanResult();
+      }
+    };
+  }
+  function freshGuestClient(state){
+    var client=createMqttClient(state.broker,{
+      clientId:guestId+"-"+state.broker.name,keepAlive:30,
+      will:{topic:base+"up/"+guestId,
+        payload:JSON.stringify({from:guestId,msg:{t:"leave"}}),
+        qos:1,retain:false}});
+    wire(state,client);
+    return client;
+  }
+  states.forEach(function(state){
+    var broker=state.broker;
+    var client,connectPromise,usedWarm=false;
+    if(warm[broker.name]){
+      client=warm[broker.name].client;
+      connectPromise=warm[broker.name].connectPromise;
+      usedWarm=true;
+      wire(state,client);
+    }else{
+      client=freshGuestClient(state);
+      connectPromise=client.connect();
+    }
+    Promise.resolve(connectPromise).then(function(ok){
+      if(cancelled)return null;
+      if(!ok&&!client.connected){
+        if(usedWarm){
+          /* warm connect died under load: one fresh attempt per broker */
+          client=freshGuestClient(state);
+          return client.connect();
+        }
+        state.phase="failed";maybeChoose();maybeScanResult();return null;
+      }
+      return true;
+    }).then(function(ok){
+      if(cancelled||ok===null||ok===undefined)return;
+      if(!client.connected){
+        state.phase="failed";maybeChoose();maybeScanResult();return;
+      }
+      return client.subscribe([
+        {topic:base+"presence",qos:1},
+        {topic:base+"down",qos:1},
+        {topic:base+"down/"+guestId,qos:1}]);
+    }).then(function(subOk){
+      if(cancelled||subOk===undefined||subOk===null)return;
+      if(state.phase==="connecting")state.phase="connected";
+      /* retained presence (if any) lands right after subscribe;
+         900ms grace covers it, the 2s beacon is the fallback and can
+         still trigger a late choose via onMessage */
+      setTimeout(function(){
+        if(cancelled||chosen)return;
+        if(state.phase==="connected")state.phase="no-presence";
+        maybeChoose();maybeScanResult();
+      },900);
+    }).catch(function(){
+      if(cancelled)return;
+      state.phase="failed";maybeChoose();maybeScanResult();
+    });
+  });
+  /* hard scan deadline: a hung broker must not stall the verdict */
+  setTimeout(function(){
+    if(cancelled||chosen||scanDone)return;
+    states.forEach(function(s){
+      if(s.phase==="connecting"||s.phase==="connected")
+        s.phase=reachableCount()>0||s.client.connected?
+          "no-presence":"failed";
+    });
+    maybeChoose();maybeScanResult();
+  },15000);
+  return {
+    cancel:function(){
+      cancelled=true;
+      if(helloTimer)clearInterval(helloTimer);
+      states.forEach(function(s){
+        if(s._graceTimer)clearTimeout(s._graceTimer);
+        if(s.client&&s.client!==net.relayClient){
+          try{s.client.close(true);}catch(e){}
+        }
+      });
+      stopRelayWarm(net.relayClient);
+    },
+    chosenBroker:function(){return chosen?chosen.broker.name:null;}
+  };
+}
+function reconnectGuestRelay(code,guestId,state,handlers){
+  /* broker blip mid-room: fresh client, resubscribe, hello again —
+     host dedupe-by-id re-welcomes and rebroadcasts the lobby */
+  var base=relayTopic(code,"");
+  setTimeout(function(){
+    if(!net.active||net.role!=="guest"||net.transport!=="relay"||
+       net.code!==code)return;
+    var client=createMqttClient(state.broker,{
+      clientId:guestId+"-"+state.broker.name,keepAlive:30,
+      will:{topic:base+"up/"+guestId,
+        payload:JSON.stringify({from:guestId,msg:{t:"leave"}}),
+        qos:1,retain:false}});
+    state.client=client;
+    client.onMessage=function(topic,payloadText){
+      net.relayRx++;
+      if(topic===base+"presence")return;
+      if(topic!==base+"down"&&topic!==base+"down/"+guestId)return;
+      var env=null;
+      try{env=JSON.parse(payloadText);}catch(e){return;}
+      if(!env||env.from!=="cps-"+code.toLowerCase()||!env.msg)return;
+      if(env.msg.t==="welcome"||env.msg.t==="reject")return;
+      noteRelaySeq(env.from,env.seq);
+      guestOnData(env.msg);
+    };
+    client.onClose=function(intentional){
+      if(!intentional&&net.active&&net.transport==="relay")
+        reconnectGuestRelay(code,guestId,state,handlers);
+    };
+    client.connect().then(function(){
+      net.relayClient=client;
+      return client.subscribe([
+        {topic:base+"presence",qos:1},
+        {topic:base+"down",qos:1},
+        {topic:base+"down/"+guestId,qos:1}]);
+    }).then(function(){
+      publishRelay(client,base+"up/"+guestId,
+        {t:"hello",name:net.myName});
+    }).catch(function(){
+      if(net.active&&net.transport==="relay")
+        reconnectGuestRelay(code,guestId,state,handlers);
+    });
+  },2000);
+}
+/* ---------- liveness timer: ping/prune off the render loop ----------
+   rAF stalls in background tabs / heavy frames; ping must not. 2s ping,
+   15s prune, identical semantics on either transport. */
+function startNetPingTimer(){
+  if(net.pingTimer)return;
+  net.pingTimer=setInterval(netPingTick,2000);
+}
+function stopNetPingTimer(){
+  if(net.pingTimer){clearInterval(net.pingTimer);net.pingTimer=null;}
+}
+function netPingTick(){
+  if(!net.active)return;
+  if(net.role==="guest")netSend({t:"ping"});
+  else netBroadcast({t:"ping"});
+  /* adaptive state rate: EMQX cap or measured relay loss -> 8Hz */
+  var emqxInvolved=(net.role==="guest"&&net.relayBroker==="emqx")||
+    Object.keys(net.conns).some(function(k){
+      return net.conns[k].kind==="relay"&&net.conns[k].broker==="emqx";});
+  net.stateHz=(emqxInvolved||net.relayLoss>0.12)?8:15;
+  var nowMs=Date.now();
+  if(net.role==="host"){
+    Object.keys(net.conns).forEach(function(k){
+      var c=net.conns[k];
+      if(c._lastSeen&&nowMs-c._lastSeen>15000){
+        try{c.close();}catch(e){} guestLeft(k);
+      }});
+  }else if(net.role==="guest"&&net.lastHostSeen&&nowMs-net.lastHostSeen>15000){
+    hostGone();
+  }
+}
 function myPlayerRec(){
   return {id:net.myId,name:net.myName,color:net.myColor,ready:false,
     host:net.role==="host",connected:true};
 }
 function broadcastLobby(){
   renderLobby();
-  if(net.role==="host")netBroadcast({t:"lobby",players:net.players,settings:net.settings,code:net.code});
+  if(net.role==="host"){
+    netBroadcast({t:"lobby",players:net.players,settings:net.settings,code:net.code});
+    publishPresenceAll(true); /* retained presence: players/started fresh */
+  }
 }
 function createRoom(){
+  if(net.active||net.joining)return Promise.resolve(false);
   net.myName=cleanName($("lobbyName").value);
   localStorage.setItem("cpsName",net.myName);
   net.settings=settingsFromUI();settingsToUI(net.settings);
-  lobbyStatus("Loading room service (PeerJS)…");
-  return loadPeerJs().then(function(Peer){
-    return new Promise(function(resolve){
-      var tries=0;
-      function attempt(){
-        var code=makeRoomCode();
-        lobbyStatus("Creating room "+code+" — contacting broker…");
-        var peer=new Peer("cps-"+code.toLowerCase(),peerOpts());
-        var settled=false;
-        var to=setTimeout(function(){
-          if(settled)return;settled=true;
-          try{peer.destroy();}catch(e){}
-          lobbyStatus("Broker did not answer in 12s — check connection and retry. Solo modes still work.",true);
-          resolve(false);
-        },12000);
-        peer.on("open",function(id){
-          if(settled)return;settled=true;clearTimeout(to);
-          net.active=true;net.role="host";net.peer=peer;net.code=code;net.myId=id;
-          net.myColor=HUMAN_COLORS[0];net.started=false;net.iceState="hosting";
-          net.players=[myPlayerRec()];net.conns={};
-          peer.on("connection",hostOnConnection);
-          peer.on("disconnected",function(){
-            lobbyStatus("Broker connection dropped — room code may stop working for new joiners. Existing players stay connected.",true);
-            try{peer.reconnect();}catch(e){}
-          });
-          lobbyStatus("Room "+code+" is open. Share the code or invite link — waiting for players (no timeout).");
+  var pref=transportPref();
+  stopRelayWarm(null); /* host needs will-armed clients, not the warm pool */
+  net.joining=true;net.role="host";
+  net.msgTx=0;net.msgRx=0;net.relayTx=0;net.relayRx=0;
+  net.stateHz=15;net.relayLoss=0;net.lastSeq={};net.seqStats={recv:0,missing:0};
+  renderLobby();
+  return new Promise(function(resolve){
+    var attempts=0;
+    function attempt(){
+      var code=makeRoomCode();
+      var settled=false,peerSettled=(pref==="relay"),relaySettled=(pref==="webrtc");
+      var peerOk=false,relayOk=false,peer=null,superseded=false;
+      net.code=code;net.myId="cps-"+code.toLowerCase();
+      $("lobbyCode").value=code;$("lobbyName").value=net.myName;
+      net.myColor=HUMAN_COLORS[0];net.started=false;net.iceState="hosting";
+      net.players=[myPlayerRec()];net.conns={};net.hostConn=null;
+      net.transport=null;net.relayBroker=null;net.relayPresence=null;
+      net.hostRelayReady=false;net.hostPeerReady=false;
+      lobbyStatus("Creating room "+code+" — connecting "+
+        (pref==="relay"?"relay…":pref==="webrtc"?"direct P2P…":"relay + direct P2P…"));
+      renderLobby();
+      function cleanupAttempt(){
+        superseded=true;
+        stopRelayHost(true);
+        if(peer){try{peer.destroy();}catch(e){}peer=null;}
+        if(net.peer)net.peer=null;
+      }
+      function maybeOpen(){
+        if(superseded)return;
+        net.hostPeerReady=peerOk;net.hostRelayReady=relayOk;
+        recomputeHostTransport();
+        if(!settled&&(peerOk||relayOk)){
+          settled=true;net.active=true;net.joining=false;
+          lobbyStatus("Room "+code+" is open ("+transportLabel()+"). "+
+            "Share the code or invite link — waiting for players (no timeout).");
           renderLobby();resolve(true);
-        });
-        peer.on("error",function(err){
-          if(settled){lobbyStatus(peerErrorText(err),true);return;}
-          if(err&&err.type==="unavailable-id"&&tries++<5){
-            try{peer.destroy();}catch(e){}attempt();return;
+        }else if(settled&&net.active){
+          renderLobby(); /* second transport arrived: indicator updates */
+        }else if(!peerOk&&!relayOk&&peerSettled&&relaySettled){
+          settled=true;net.joining=false;net.role=null;net.code=null;
+          net.myId=null;net.players=[];net.transport=null;
+          lobbyStatus("Could not create a room — relay brokers and the direct "+
+            "room service are unreachable. Check your connection; solo modes still work.",true);
+          renderLobby();resolve(false);
+        }
+      }
+      if(pref!=="webrtc"){
+        startRelayHost(code,{checkCollision:pref==="relay"}).then(function(res){
+          if(superseded)return;
+          if(res.collision&&!settled&&attempts++<3){
+            cleanupAttempt();attempt();return;
           }
-          settled=true;clearTimeout(to);
-          lobbyStatus(peerErrorText(err),true);resolve(false);
+          relaySettled=true;relayOk=!!res.ok;maybeOpen();
         });
       }
-      attempt();
-    });
-  }).catch(function(e){lobbyStatus(e.message,true);return false;});
+      if(pref!=="relay"){
+        loadPeerJs().then(function(Peer){
+          if(superseded)return;
+          peer=new Peer(net.myId,peerOpts());net.peer=peer;
+          var to=setTimeout(function(){
+            if(peerSettled||superseded)return;
+            peerSettled=true;
+            if(!peerOk){try{peer.destroy();}catch(e){}if(net.peer===peer)net.peer=null;}
+            maybeOpen();
+          },12000);
+          peer.on("open",function(){
+            if(superseded)return;
+            clearTimeout(to);peerOk=true;peerSettled=true;net.iceState="hosting";
+            peer.on("connection",hostOnConnection);
+            peer.on("disconnected",function(){
+              if(net.active&&net.transport==="webrtc")
+                lobbyStatus("Direct room service dropped — existing players stay "+
+                  "connected; new joiners may need the relay.",true);
+              try{peer.reconnect();}catch(e){}
+            });
+            maybeOpen();
+          });
+          peer.on("error",function(err){
+            if(superseded)return;
+            if(err&&err.type==="unavailable-id"&&!settled&&attempts++<5){
+              clearTimeout(to);cleanupAttempt();attempt();return;
+            }
+            if(!peerOk){clearTimeout(to);peerSettled=true;maybeOpen();}
+            else if(net.transport==="webrtc")lobbyStatus(peerErrorText(err),true);
+          });
+        }).catch(function(){
+          if(superseded)return;
+          peerSettled=true;maybeOpen();
+        });
+      }
+    }
+    attempt();
+  });
 }
+
 function hostOnConnection(conn){
   trackIce(conn);
   conn.on("open",function(){
-    var name=cleanName(conn.metadata&&conn.metadata.name);
+    var link=makeWebrtcLink(conn,conn.peer);
+    conn.on("data",function(msg){
+      if(net.conns[conn.peer]===link)hostOnData(link,msg);
+    });
+    conn.on("close",function(){
+      if(net.conns[conn.peer]===link)guestLeft(conn.peer);
+    });
+    conn.on("error",function(){
+      if(net.conns[conn.peer]===link)guestLeft(conn.peer);
+    });
+    acceptGuest(link,conn.metadata&&conn.metadata.name);
+  });
+}
+function acceptGuest(link,name){
+  /* Shared accept path for WebRTC and relay. Dedupe by player id: the same
+     guest racing both transports (or retrying) replaces its link and keeps
+     slot/colour/ready — never a second player row. */
+  name=cleanName(name);
+  var existing=net.players.filter(function(p){return p.id===link.peer;})[0];
+  var isDedupe=!!existing; /* known id: transport race / rejoin, never a new row */
+  if(!isDedupe){
     var connected=net.players.filter(function(p){return p.connected;}).length;
     var reject=null;
     if(net.started)reject="That room has already started — ask the host to return to the lobby.";
-    else if(connected>=net.settings.maxHumans)reject="Room is full ("+net.settings.maxHumans+" humans).";
+    else if(connected>=net.settings.maxHumans)
+      reject="Room is full ("+net.settings.maxHumans+" humans).";
     if(reject){
-      try{conn.send({t:"reject",reason:reject});}catch(e){}
-      setTimeout(function(){try{conn.close();}catch(e){}},350);
-      return;
+      net.msgTx++;
+      try{link.send({t:"reject",reason:reject});}catch(e){}
+      setTimeout(function(){try{link.close();}catch(e){}},350);
+      return false;
     }
+  }
+  if(existing){existing.connected=true;existing.name=name;existing.leftIntentionally=false;}
+  else{
     var slot=net.players.length;
-    var pl={id:conn.peer,name:name,color:HUMAN_COLORS[slot%HUMAN_COLORS.length],
-      ready:false,host:false,connected:true};
-    net.players.push(pl);net.conns[conn.peer]=conn;conn._lastSeen=Date.now();
-    conn.on("data",function(msg){hostOnData(conn,msg);});
-    conn.on("close",function(){guestLeft(conn.peer);});
-    conn.on("error",function(){guestLeft(conn.peer);});
-    conn.send({t:"welcome",you:conn.peer,code:net.code,players:net.players,settings:net.settings});
-    lobbyStatus(name+" joined — "+(connected+1)+" humans in the room.");
-    broadcastLobby();
-  });
+    net.players.push({id:link.peer,name:name,
+      color:HUMAN_COLORS[slot%HUMAN_COLORS.length],
+      ready:false,host:false,connected:true});
+  }
+  var old=net.conns[link.peer];
+  net.conns[link.peer]=link;link._lastSeen=Date.now();
+  if(old&&old!==link){try{old.close();}catch(e){}}
+  if(link.kind==="relay"){
+    net.hostRelayReady=true;recomputeHostTransport();
+    if(link.broker==="emqx")net.stateHz=8;
+  }
+  if(!net.active&&net.role==="host"){net.active=true;net.joining=false;}
+  netSendTo(link.peer,{t:"welcome",you:link.peer,code:net.code,
+    players:net.players,settings:net.settings});
+  var n=net.players.filter(function(p){return p.connected;}).length;
+  lobbyStatus(name+" joined via "+(link.kind==="relay"?"relay":"direct P2P")+
+    " — "+n+" humans in the room.");
+  broadcastLobby();
+  return true;
 }
+
 function guestLeft(id){
   var pl=net.players.filter(function(p){return p.id===id;})[0];
   if(!pl||!pl.connected)return;
   pl.connected=false;pl.ready=false;
-  delete net.conns[id];
+  var link=net.conns[id];delete net.conns[id];
   dropRemote(id);
   toast((pl.name||"A player")+" disconnected — race continues");
+  netBroadcast({t:"leaveNotice",id:id,name:pl.name});
   broadcastLobby();updateTower(true);
+  if(link){try{link.close();}catch(e){}}
 }
+
 function joinRoom(codeArg,nameArg){
   if(net.active||net.joining)return Promise.resolve(false);
-  net.joining=true;
-  net.myName=cleanName(nameArg||$("lobbyName").value);
-  localStorage.setItem("cpsName",net.myName);
   var code=String(codeArg||$("lobbyCode").value||"").trim().toUpperCase();
   if(!/^[A-Z0-9]{6}$/.test(code)){
-    net.joining=false;lobbyStatus("Enter the 6-character room code from the host.",true);return Promise.resolve(false);
+    lobbyStatus("Enter the 6-character room code from the host.",true);
+    return Promise.resolve(false);
   }
-  lobbyStatus("Loading room service (PeerJS)…");
-  return loadPeerJs().then(function(Peer){
-    return new Promise(function(resolve){
-      var guestId="cps-g-"+Math.random().toString(36).slice(2,10);
-      var peer=new Peer(guestId,peerOpts());
-      var settled=false;
-      function fail(msg){
-        if(settled)return;settled=true;net.joining=false;
-        lobbyStatus(msg+" (ICE: "+net.iceState+")",true);
-        try{peer.destroy();}catch(e){}
-        net.active=false;renderLobby();resolve(false);
+  net.myName=cleanName(nameArg||$("lobbyName").value);
+  localStorage.setItem("cpsName",net.myName);
+  var pref=transportPref();
+  var guestId="cps-g-"+Math.random().toString(36).slice(2,10);
+  var hostId="cps-"+code.toLowerCase();
+  net.joining=true;net.role="guest";net.transport=null;net.myId=guestId;
+  $("lobbyCode").value=code;$("lobbyName").value=net.myName;
+  net.relayPresence=null;net.relayBroker=null;net.iceState="—";
+  net.msgTx=0;net.msgRx=0;net.relayTx=0;net.relayRx=0;
+  net.stateHz=15;net.relayLoss=0;net.lastSeq={};net.seqStats={recv:0,missing:0};
+  lobbyStatus(pref==="relay"?"Connecting via relay…":
+    pref==="webrtc"?"Connecting direct P2P…":
+    "Connecting… (relay + direct P2P, first one wins)");
+  renderLobby();
+  return new Promise(function(resolve){
+    var settled=false,relayScan=null,peer=null;
+    var relayResult=null,peerFailed=false,peerFailMsg="";
+    var overall=setTimeout(function(){
+      if(relayResult==="none")
+        fail("Room "+code+" not found — check the code, or the host has left. "+
+          "(Relay brokers reachable, but no host presence for that code.)");
+      else if(relayResult==="unreachable")
+        fail("Could not join room "+code+" — relay brokers unreachable and "+
+          "direct P2P failed (strict NAT / no TURN route). Check your "+
+          "connection; solo modes still work.");
+      else
+        fail("Could not join room "+code+" — the host is not answering on "+
+          "relay or direct P2P. Check the code and your connection.");
+    },20000);
+    function cleanup(winner){
+      if(relayScan)relayScan.cancel();
+      if(winner!=="webrtc"&&peer){try{peer.destroy();}catch(e){}peer=null;net.peer=null;}
+    }
+    function succeed(msg,transport,link,client,broker){
+      if(settled)return;
+      settled=true;clearTimeout(overall);net.joining=false;net.msgRx++;
+      net.active=true;net.role="guest";net.code=code;net.myId=guestId;
+      net.transport=transport;net.hostConn=link;net.lastHostSeen=Date.now();
+      net.players=msg.players;net.settings=msg.settings;net.started=false;
+      if(transport==="relay"){
+        net.relayClient=client;net.relayBroker=broker.name;
+        if(broker.name==="emqx")net.stateHz=8;
       }
-      var to=setTimeout(function(){
-        fail("Could not join room "+code+" in 15s — wrong code, host offline, or WebRTC blocked (no TURN route).");
-      },15000);
-      peer.on("error",function(err){
-        if(!settled){clearTimeout(to);fail(peerErrorText(err));}
-        else lobbyStatus(peerErrorText(err),true);
+      var me=net.players.filter(function(p){return p.id===guestId;})[0];
+      net.myColor=me?me.color:HUMAN_COLORS[1];
+      settingsToUI(net.settings);
+      cleanup(transport);
+      lobbyStatus("Joined room "+code+" — "+
+        (transport==="relay"?"Connected via relay":"Direct P2P")+
+        ". Tap Ready — host starts when everyone's in.");
+      renderLobby();resolve(true);
+    }
+    function fail(msg){
+      if(settled)return;
+      settled=true;clearTimeout(overall);net.joining=false;
+      cleanup(null);
+      net.active=false;net.role=null;net.transport=null;net.hostConn=null;net.myId=null;
+      net.relayClient=null;net.players=[];
+      lobbyStatus(msg,true);renderLobby();resolve(false);
+    }
+    function maybeFail(){
+      if(settled)return;
+      if(pref==="relay"){
+        if(relayResult==="none")
+          fail("Room "+code+" not found — check the code, or the host has left. "+
+            "(Relay brokers reachable, but no host presence for that code.)");
+        else if(relayResult==="unreachable")
+          fail("Could not reach any relay broker — check your connection and "+
+            "try again. Solo modes still work.");
+        return;
+      }
+      if(pref==="webrtc"){
+        if(peerFailed)fail(peerFailMsg+" (ICE: "+net.iceState+")");
+        return;
+      }
+      /* auto: bad code only once relay says no presence AND direct failed;
+         transport error only once both are dead — never blame the code
+         for a transport failure */
+      if(relayResult==="none"&&peerFailed)
+        fail("Room "+code+" not found — check the code, or the host has left.");
+      else if(relayResult==="unreachable"&&peerFailed)
+        fail("Could not join room "+code+" — relay brokers unreachable and "+
+          "direct P2P failed (strict NAT / no TURN route). Check your "+
+          "connection; solo modes still work.");
+    }
+    if(pref!=="webrtc"){
+      relayScan=startRelayGuest(code,guestId,{
+        isSettled:function(){return settled;},
+        onWelcome:function(msg,client,broker){
+          succeed(msg,"relay",makeRelayGuestLink(code,guestId),client,broker);
+        },
+        onReject:function(reason){fail(reason);},
+        onScanResult:function(r){relayResult=r;maybeFail();}
       });
-      peer.on("open",function(id){
-        lobbyStatus("Contacting host of room "+code+"…");
-        var conn=peer.connect("cps-"+code.toLowerCase(),
-          {reliable:true,metadata:{name:net.myName}});
-        net.hostConn=conn;trackIce(conn);
-        conn.on("data",function(msg){
-          if(msg&&msg.t==="reject"){clearTimeout(to);fail(msg.reason);return;}
-          if(msg&&msg.t==="welcome"&&!settled){
-            settled=true;net.joining=false;clearTimeout(to);
-            net.active=true;net.role="guest";net.peer=peer;net.code=code;net.myId=id;net.lastHostSeen=Date.now();
-            net.players=msg.players;net.settings=msg.settings;net.started=false;
-            var me=net.players.filter(function(p){return p.id===id;})[0];
-            net.myColor=me?me.color:HUMAN_COLORS[1];
-            settingsToUI(net.settings);
-            lobbyStatus("Joined room "+code+" as "+net.myName+". Tap Ready — host starts when everyone's in.");
-            renderLobby();resolve(true);return;
+    }
+    if(pref!=="relay"){
+      loadPeerJs().then(function(Peer){
+        if(settled)return;
+        peer=new Peer(guestId,peerOpts());
+        peer.on("error",function(err){
+          if(settled){
+            if(net.transport==="webrtc")lobbyStatus(peerErrorText(err),true);
+            return;
           }
-          guestOnData(msg);
+          peerFailed=true;peerFailMsg=peerErrorText(err);maybeFail();
         });
-        conn.on("close",function(){
-          if(!settled){clearTimeout(to);fail("Connection to host closed before joining.");}
-          else hostGone();
+        peer.on("open",function(){
+          if(settled)return;
+          var conn=peer.connect(hostId,{reliable:true,metadata:{name:net.myName}});
+          trackIce(conn);
+          var link=makeWebrtcLink(conn,hostId);
+          conn.on("data",function(msg){
+            if(settled){guestOnData(msg);return;}
+            if(msg&&msg.t==="reject"){fail(msg.reason);return;}
+            if(msg&&msg.t==="welcome"){
+              net.peer=peer;succeed(msg,"webrtc",link,null,null);return;
+            }
+            guestOnData(msg);
+          });
+          conn.on("close",function(){
+            if(!settled){
+              peerFailed=true;
+              peerFailMsg="Connection to host closed before joining.";
+              maybeFail();
+            }else if(net.transport==="webrtc"&&net.hostConn===link)hostGone();
+          });
+          conn.on("error",function(){
+            if(!settled){
+              peerFailed=true;peerFailMsg="Connection to host failed.";
+              maybeFail();
+            }
+          });
         });
-        conn.on("error",function(){
-          if(!settled){clearTimeout(to);fail("Connection to host failed.");}
-        });
+      }).catch(function(e){
+        if(settled)return;
+        peerFailed=true;peerFailMsg=e.message;maybeFail();
       });
-    });
-  }).catch(function(e){net.joining=false;lobbyStatus(e.message,true);return false;});
+    }
+  });
 }
+
 function hostGone(){
   if(!net.active)return;
   var code=net.code;
@@ -4532,32 +5504,61 @@ function hostGone(){
   toast("Host disconnected — room ended");
 }
 function leaveRoom(why){
-  /* Gemini-leg merge: graceful teardown notices (no host migration) */
-  if(net.active&&net.role==="host"&&why!=="host-gone")netBroadcast({t:"hostLeaving"});
-  if(net.active&&net.role==="guest"&&why!=="host-gone")netSend({t:"leave"});
-  Object.keys(net.conns).forEach(function(k){try{net.conns[k].close();}catch(e){}});
+  /* graceful teardown notices on whichever transport each guest uses */
+  var wasHost=net.role==="host";
+  stopNetPingTimer();
+  if(net.active&&wasHost&&why!=="host-gone")netBroadcast({t:"hostLeaving"});
+  if(net.active&&!wasHost&&why!=="host-gone")netSend({t:"leave"});
+  Object.keys(net.conns).forEach(function(k){
+    try{net.conns[k].close();}catch(e){}});
   if(net.hostConn){try{net.hostConn.close();}catch(e){}}
+  if(wasHost)stopRelayHost(true); /* clear retained presence on all brokers */
+  if(net.relayClient){try{net.relayClient.close(true);}catch(e){}}
+  stopRelayWarm(null);
   if(net.peer){try{net.peer.destroy();}catch(e){}}
   net.active=false;net.role=null;net.peer=null;net.code=null;net.myId=null;
-  net.players=[];net.conns={};net.hostConn=null;net.started=false;net.iceState="—";
+  net.players=[];net.conns={};net.hostConn=null;net.started=false;
+  net.iceState="—";net.transport=null;net.relayClient=null;
+  net.relayBroker=null;net.relayPresence=null;net.joining=false;
+  net.hostRelayReady=false;net.hostPeerReady=false;net.stateHz=15;
   hideRemotes();
   renderLobby();
 }
+
 function netBroadcast(msg){
+  /* host -> all guests; relay guests share one publish per broker (down),
+     WebRTC guests get individual sends — mixed transport transparently */
   if(net.role!=="host")return;
+  net.msgTx++;
+  var relayEntries={};
   Object.keys(net.conns).forEach(function(k){
-    try{net.conns[k].send(msg);}catch(e){}
+    var link=net.conns[k];
+    if(link.kind==="relay")relayEntries[link._entry.broker.name]=link._entry;
+    else{try{link.send(msg);}catch(e){}}
+  });
+  Object.keys(relayEntries).forEach(function(name){
+    publishRelay(relayEntries[name].client,relayTopic(net.code,"down"),msg);
   });
 }
 function netSend(msg){
-  if(net.role==="guest"&&net.hostConn){try{net.hostConn.send(msg);}catch(e){}}
+  if(net.role==="guest"&&net.hostConn){
+    net.msgTx++;try{net.hostConn.send(msg);}catch(e){}
+  }
   else if(net.role==="host")netBroadcast(msg);
 }
+function netSendTo(id,msg){
+  var link=net.conns[id];
+  if(!link)return false;
+  net.msgTx++;try{link.send(msg);}catch(e){}
+  return true;
+}
+
 function ownState(){
   var ev=battle.active?evaluateParking():null;
   return {id:net.myId,name:net.myName,color:net.myColor,
     x:carState.x,z:carState.z,h:carState.heading,
-    speed:Math.hypot(carState.vx,carState.vz),gear:gear,steer:carState.steer,
+    speed:Math.hypot(carState.vx,carState.vz),vx:carState.vx,vz:carState.vz,
+    gear:gear,steer:carState.steer,
     lap:Math.min(race.lap,RACE_LAPS),progress:race.progress,
     finished:race.finished,finishTime:race.myFinishTime||0,
     parked:battle.placed,dist:ev?ev.dist:999,align:ev?ev.align:0};
@@ -4567,6 +5568,7 @@ function applyRemoteState(st){
   var r=ensureRemote(st.id,st.name,st.color);
   if(!r.hasState||Math.hypot(st.x-r.x,st.z-r.z)>25){r.x=st.x;r.z=st.z;r.heading=st.h;}
   r.tx=st.x;r.tz=st.z;r.th=st.h;r.tspeed=st.speed;r.tsteer=st.steer||0;
+  r.tvx=st.vx||0;r.tvz=st.vz||0;r.lastStateAt=Date.now();
   r.gear=st.gear;r.lap=st.lap;r.progress=st.progress;
   r.finished=!!st.finished;r.finishTime=st.finishTime||0;
   r.parked=!!st.parked;r.dist=st.dist;r.align=st.align;r.hasState=true;
@@ -4579,7 +5581,7 @@ function netSendState(force){
     var states=[ownState()];
     remoteList().forEach(function(r){
       states.push({id:r.id,name:r.name,color:r.color,x:r.tx,z:r.tz,h:r.th,
-        speed:r.tspeed,gear:r.gear,steer:r.tsteer,lap:r.lap,progress:r.progress,
+        speed:r.tspeed,vx:r.tvx||0,vz:r.tvz||0,gear:r.gear,steer:r.tsteer,lap:r.lap,progress:r.progress,
         finished:r.finished,finishTime:r.finishTime,parked:r.parked,dist:r.dist,align:r.align});
     });
     netBroadcast({t:"snap",states:states,
@@ -4592,7 +5594,7 @@ function netSendState(force){
 }
 function hostOnData(conn,msg){
   if(!msg||!msg.t)return;
-  conn._lastSeen=Date.now();
+  conn._lastSeen=Date.now();net.msgRx++;
   if(msg.t==="ready"){
     var pl=net.players.filter(function(p){return p.id===conn.peer;})[0];
     if(pl){pl.ready=!!msg.ready;broadcastLobby();}
@@ -4612,19 +5614,21 @@ function hostOnData(conn,msg){
       if(ev.inside&&!ev.wrongWay&&(r.tspeed||0)<0.6&&r.gear==="P"){
         assignBattlePlace(conn.peer,pl2?pl2.name:r.name,battle.time);
       }else{
-        try{conn.send({t:"parkReject",
-          reason:"Host could not confirm that park (position/gear) — hold still in P and retry."});}catch(e){}
+        netSendTo(conn.peer,{t:"parkReject",
+          reason:"Host could not confirm that park (position/gear) — hold still in P and retry."});
       }
     }
   }else if(msg.t==="ping"){
-    try{conn.send({t:"pong"});}catch(e){}
+    netSendTo(conn.peer,{t:"pong"});
   }else if(msg.t==="leave"){
+    var pl3=net.players.filter(function(p){return p.id===conn.peer;})[0];
+    if(pl3)pl3.leftIntentionally=true;
     guestLeft(conn.peer);
   }
 }
 function guestOnData(msg){
   if(!msg||!msg.t)return;
-  net.lastHostSeen=Date.now();
+  net.lastHostSeen=Date.now();net.msgRx++;
   if(msg.t==="ping"){netSend({t:"pong"});return;}
   if(msg.t==="pong")return;
   if(msg.t==="hostLeaving"){hostGone();return;}
@@ -4632,9 +5636,13 @@ function guestOnData(msg){
     net.players=msg.players;net.settings=msg.settings;settingsToUI(net.settings);
     var me=net.players.filter(function(p){return p.id===net.myId;})[0];
     if(me)net.myColor=me.color;
+    /* ready resync: a ready toggle sent while the relay socket was dead
+       (broker keepalive during a long frame/background) must not be lost */
+    if(me&&net.myReady&&!me.ready)netSend({t:"ready",ready:true});
     renderLobby();
   }else if(msg.t==="start"){
-    net.started=true;
+    if(net.started&&msg.seed===net.lastStartSeed)return; /* QoS1 redelivery */
+    net.started=true;net.lastStartSeed=msg.seed;
     var myHuman=msg.players.findIndex(function(p){return p.id===net.myId;});
     if(msg.mode==="battle")startBattle({humans:msg.players.length,myHuman:myHuman,
       seed:msg.seed,players:msg.players,countdown:3.2});
@@ -4685,6 +5693,7 @@ function hostStart(soloTest){
   var seed=Math.floor(Math.random()*1e9)>>>0;
   var ai=net.settings.mode==="battle"?0:Math.min(net.settings.ai,8-players.length);
   net.started=true;
+  publishPresenceAll(true);
   netBroadcast({t:"start",mode:net.settings.mode,seed:seed,ai:ai,players:players});
   if(net.settings.mode==="battle")
     startBattle({humans:players.length,myHuman:0,seed:seed,players:players,countdown:3.2});
@@ -4704,7 +5713,8 @@ function returnToLobby(fromHost){
   if(levelGroup)levelGroup.visible=true;
   if(net.active){
     net.started=false;
-    net.players.forEach(function(p){p.ready=false;});
+    if(net.role==="host")publishPresenceAll(true);
+    net.players.forEach(function(p){p.ready=false;});net.myReady=false;
     if(net.role==="host"&&!fromHost)broadcastLobby();
     if(net.role==="host")netBroadcast({t:"returnLobby"});
     openLobby(net.settings.mode);
@@ -4730,27 +5740,19 @@ function netTick(dt){
   updateNameplates();
   updateTower(false);
   if(!net.active)return;
-  /* keep ICE state fresh for __cps / diagnosis */
-  var conn=net.role==="guest"?net.hostConn:
-    net.conns[Object.keys(net.conns)[0]];
-  if(conn)trackIce(conn);
+  /* keep ICE state fresh for __cps / diagnosis (WebRTC links only) */
+  var iceConn=null;
+  if(net.role==="guest"&&net.hostConn&&net.hostConn.kind==="webrtc")
+    iceConn=net.hostConn.conn;
+  else if(net.role==="host"){
+    var wk=Object.keys(net.conns).filter(function(k){
+      return net.conns[k].kind==="webrtc";})[0];
+    if(wk)iceConn=net.conns[wk].conn;
+  }
+  if(iceConn)trackIce(iceConn);
   net.sendAcc+=dt;
-  if(net.sendAcc>=1/15){net.sendAcc=0;netSendState(false);}
-  net.pingAcc+=dt;
-  if(net.pingAcc>2){net.pingAcc=0;
-    if(net.role==="guest")netSend({t:"ping"});
-    else netBroadcast({t:"ping"});
-    /* prune peers silent >15s (backgrounded/dead tabs) */
-    var nowMs=Date.now();
-    if(net.role==="host"){
-      Object.keys(net.conns).forEach(function(k){
-        var c=net.conns[k];
-        if(c._lastSeen&&nowMs-c._lastSeen>15000){
-          try{c.close();}catch(e){} guestLeft(k);
-        }});
-    }else if(net.role==="guest"&&net.lastHostSeen&&nowMs-net.lastHostSeen>15000){
-      hostGone();
-    }}
+  if(net.sendAcc>=1/(net.stateHz||15)){net.sendAcc=0;netSendState(false);}
+  /* ping/prune/adaptive-rate live in netPingTick (setInterval, off rAF) */
 }
 
 /* ---------- solo menu + lobby wiring ---------- */
@@ -4791,13 +5793,14 @@ $("soloTestBtn").addEventListener("click",function(){hostStart(true);});
 $("readyBtn").addEventListener("click",function(){
   var me=net.players.filter(function(p){return p.id===net.myId;})[0];
   if(!me)return;
-  me.ready=!me.ready;
+  me.ready=!me.ready;net.myReady=me.ready;
   if(net.role==="guest")netSend({t:"ready",ready:me.ready});
   else broadcastLobby();
   renderLobby();
 });
 $("copyLinkBtn").addEventListener("click",function(){
   var link=$("lobbyLink").value;
+  try{$("lobbyLink").select();}catch(e){}
   function done(){toast("Invite link copied: "+link);}
   if(navigator.clipboard&&navigator.clipboard.writeText)
     navigator.clipboard.writeText(link).then(done,function(){toast(link);});
@@ -4810,7 +5813,7 @@ $("copyLinkBtn").addEventListener("click",function(){
     }else if(!net.active){net.settings=settingsFromUI();settingsToUI(net.settings);}
   });
 });
-$("buildMark").textContent="build "+CPS_BUILD+" · rooms via WebRTC (PeerJS)";
+$("buildMark").textContent="build "+CPS_BUILD+" · rooms via relay + WebRTC";
 
 /* ---------- window.__cps test/evidence hook ----------
    state() snapshot: build, mode, room code/role/ICE, players, own +
@@ -4827,6 +5830,17 @@ function cpsSnapshot(){
     halation:gradePass?gradePass.uniforms.uHalation.value:null,
     mode:battle.active?"battle":appMode,
     roomCode:net.code,role:net.role,iceState:net.iceState,
+    transport:net.transport,
+    relayConnected:!!(net.relayClient&&net.relayClient.connected)||
+      (net.relayClients||[]).some(function(e){return e.connected;}),
+    relayBroker:net.relayBroker,relayPresence:net.relayPresence,
+    msgTx:net.msgTx,msgRx:net.msgRx,relayTx:net.relayTx,relayRx:net.relayRx,
+    stateHz:net.stateHz,relayLoss:net.relayLoss,myReady:net.myReady,
+    links:Object.keys(net.conns).map(function(id){
+        return {id:id,kind:net.conns[id].kind,broker:net.conns[id].broker||null};})
+      .concat(net.role==="guest"&&net.hostConn?
+        [{id:net.hostConn.peer,kind:net.hostConn.kind,
+          broker:net.hostConn.broker||null}]:[]),
     lastError:net.lastError,started:net.started,
     settings:Object.assign({},net.settings),
     players:net.players.map(function(p){return {id:p.id,name:p.name,
@@ -4866,12 +5880,17 @@ function cpsSnapshot(){
 window.__cps={
   version:CPS_BUILD,
   state:cpsSnapshot,snapshot:cpsSnapshot,
-  createRoom:function(name){if(name)$("lobbyName").value=name;openLobby(net.settings.mode);return createRoom();},
-  joinRoom:function(code,name){openLobby(net.settings.mode);return joinRoom(code,name);},
+  createRoom:function(name,transport){if(name)$("lobbyName").value=name;
+    net.transportPrefOverride=transport||null;
+    openLobby(net.settings.mode);return createRoom();},
+  joinRoom:function(code,name,transport){
+    net.transportPrefOverride=transport||null;
+    openLobby(net.settings.mode);return joinRoom(code,name);},
   hostStart:function(soloTest){hostStart(!!soloTest);},
   setReady:function(v){
     var me=net.players.filter(function(p){return p.id===net.myId;})[0];
     if(me){me.ready=v==null?!me.ready:!!v;
+      net.myReady=me.ready;
       if(net.role==="guest")netSend({t:"ready",ready:me.ready});else broadcastLobby();
       renderLobby();}
   },
@@ -4894,7 +5913,13 @@ window.__cps={
 };
 
 window.addEventListener("beforeunload",function(){
-  if(net.active&&net.role==="host")netBroadcast({t:"hostLeaving"});
+  if(net.active&&net.role==="host"){
+    netBroadcast({t:"hostLeaving"});
+    (net.relayClients||[]).forEach(function(e){
+      if(e.client&&e.client.connected){
+        try{e.client.publish(relayTopic(e.code,"presence"),"",1,true);}catch(err){}
+      }});
+  }
   else if(net.active&&net.role==="guest")netSend({t:"leave"});
 });
 /* deep link: ?room=CODE&name=NAME lands in lobby; both present = auto-join */
@@ -4903,7 +5928,17 @@ window.addEventListener("beforeunload",function(){
   if(q.get("room")){
     openLobby(q.get("mode")==="battle"?"battle":"race");
     if(q.get("name")){
-      setTimeout(function(){if(!net.active)joinRoom(q.get("room"),q.get("name"));},600);
+      /* deep-link auto-join; one retry if the first attempt died on
+         transport while the scene was still building (slow phones) */
+      setTimeout(function(){
+        if(net.active)return;
+        joinRoom(q.get("room"),q.get("name")).then(function(ok){
+          if(!ok&&!net.active&&/unreachable|not answering|Could not reach/.test(net.lastError||""))
+            setTimeout(function(){
+              if(!net.active)joinRoom(q.get("room"),q.get("name"));
+            },3000);
+        });
+      },1500);
     }
   }else if(q.get("name")){
     $("lobbyName").value=q.get("name");
